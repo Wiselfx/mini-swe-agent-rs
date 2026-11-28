@@ -59,8 +59,15 @@ Native HTTP implementations are included for:
 - OpenRouter chat completions and Responses API
 - Portkey chat completions and Responses API
 - Requesty chat completions
+- OpenCode Go (`opencode_go/<model>` or `opencode-go/<model>`) through
+  `https://opencode.ai/inference/go/openai/v1`, authenticated with
+  `OPENCODE_API_KEY`
 - Text actions, chat tool calls, and Responses API function calls
 - Deterministic test models, roulette, and interleaving models
+
+`model.model_kwargs.timeout` sets the per-request timeout in seconds (default
+60). Provider-specific values that only make sense in LiteLLM (`api_key`,
+`litellm_session_id`, `timeout`) are stripped from the request payload.
 
 Cost tracking uses the bundled model registry, `model.pricing` overrides, or
 provider-reported usage. `cost_tracking: ignore_errors` remains available for

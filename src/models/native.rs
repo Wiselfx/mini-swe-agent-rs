@@ -46,6 +46,7 @@ pub struct NativeModel {
     pub type_name: String,
     client: reqwest::blocking::Client,
     custom_registry: Json,
+    session_id: String,
 }
 
 fn default_observation() -> &'static str {
@@ -110,9 +111,22 @@ impl NativeModel {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|text| serde_json::from_str::<Json>(&text).ok())
             .unwrap_or_else(|| json!({}));
+        let timeout_secs = config
+            .get("model_kwargs")
+            .and_then(Value::as_object)
+            .and_then(|kwargs| kwargs.get("timeout"))
+            .and_then(Value::as_u64)
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(60);
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(timeout_secs))
             .build()?;
+        let session_id = config
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if provider == Provider::Portkey && env::var("PORTKEY_API_KEY").is_err() {
             return Err(value_error(
                 "Portkey API key is required. Set PORTKEY_API_KEY or run `mini-extra config set PORTKEY_API_KEY YOUR_KEY`.",
@@ -125,6 +139,7 @@ impl NativeModel {
             type_name: type_name.into(),
             client,
             custom_registry,
+            session_id,
         })
     }
 
@@ -287,6 +302,16 @@ impl NativeModel {
                             .unwrap_or_else(|_| "https://api.openai.com/v1".into()),
                         model.to_owned(),
                     )
+                } else if let Some(model) = name
+                    .strip_prefix("opencode_go/")
+                    .or_else(|| name.strip_prefix("opencode-go/"))
+                {
+                    (
+                        env::var("OPENCODE_GO_BASE_URL").unwrap_or_else(|_| {
+                            "https://opencode.ai/inference/go/openai/v1".into()
+                        }),
+                        model.to_owned(),
+                    )
                 } else if let Some(model) = name.strip_prefix("gemini/") {
                     (
                         env::var("GEMINI_BASE_URL")
@@ -369,6 +394,8 @@ impl NativeModel {
             "REQUESTY_API_KEY"
         } else if self.provider == Provider::Portkey {
             "PORTKEY_API_KEY"
+        } else if name.starts_with("opencode_go/") || name.starts_with("opencode-go/") {
+            "OPENCODE_API_KEY"
         } else if name.starts_with("anthropic/") {
             "ANTHROPIC_API_KEY"
         } else if name.starts_with("gemini/") {
@@ -398,6 +425,9 @@ impl NativeModel {
             } else {
                 builder = builder.bearer_auth(key);
             }
+        }
+        if name.starts_with("opencode_go/") || name.starts_with("opencode-go/") {
+            builder = builder.header("x-opencode-session", self.session_id.as_str());
         }
         if self.provider == Provider::Portkey {
             if let Ok(key) = env::var("PORTKEY_VIRTUAL_KEY") {
@@ -437,6 +467,9 @@ impl NativeModel {
         let _ = api_base;
         kwargs.remove("drop_params");
         kwargs.remove("custom_llm_provider");
+        kwargs.remove("litellm_session_id");
+        kwargs.remove("api_key");
+        kwargs.remove("timeout");
         let prepared = if self.style == Style::Response {
             prepare_response_messages(messages)
         } else {
@@ -1110,4 +1143,67 @@ fn anthropic_response_to_openai(response: Json) -> Json {
         message.insert("tool_calls".into(), json!(calls));
     }
     json!({"choices":[{"message":Value::Object(message),"finish_reason":if calls.is_empty(){"stop"}else{"tool_calls"}}],"usage":{"prompt_tokens":input,"completion_tokens":output,"cache_read_input_tokens":response.pointer("/usage/cache_read_input_tokens").cloned().unwrap_or_else(||json!(0)),"cache_creation_input_tokens":response.pointer("/usage/cache_creation_input_tokens").cloned().unwrap_or_else(||json!(0))}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn native_model(model_name: &str, session_id: Option<&str>) -> NativeModel {
+        let mut config = Map::new();
+        config.insert("model_name".into(), json!(model_name));
+        if let Some(session_id) = session_id {
+            config.insert("session_id".into(), json!(session_id));
+        }
+        NativeModel::new(Provider::LiteLLM, Style::Toolcall, config, "test").unwrap()
+    }
+
+    #[test]
+    fn opencode_go_uses_go_route_and_session_header() {
+        let model = native_model("opencode_go/deepseek-v4.1-flash", None);
+        let (url, transport, api_model) = model.endpoint().unwrap();
+        assert_eq!(transport, Transport::OpenAi);
+        assert_eq!(api_model, "deepseek-v4.1-flash");
+        assert!(url.ends_with("/chat/completions"));
+        assert!(!model.session_id.is_empty());
+
+        let request = model.request_builder(&url, &json!({})).build().unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get("x-opencode-session")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            model.session_id
+        );
+    }
+
+    #[test]
+    fn opencode_go_honors_configured_session_id() {
+        let model = native_model("opencode-go/deepseek-v4.1-flash", Some("session-123"));
+        let request = model
+            .request_builder("https://example.test/chat/completions", &json!({}))
+            .build()
+            .unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get("x-opencode-session")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "session-123"
+        );
+    }
+
+    #[test]
+    fn other_models_do_not_get_opencode_session_header() {
+        let model = native_model("openai/example-model", None);
+        let request = model
+            .request_builder("https://example.test/chat/completions", &json!({}))
+            .build()
+            .unwrap();
+        assert!(!request.headers().contains_key("x-opencode-session"));
+    }
 }
