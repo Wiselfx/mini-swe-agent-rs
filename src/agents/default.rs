@@ -7,6 +7,7 @@ use crate::{
     error::{ErrorKind, MiniError},
     models::Model,
     template::render,
+    ui::{self, Footer, MessageView, PickerRow, Tone, Ui},
 };
 use serde_json::{Value, json};
 use std::{
@@ -63,7 +64,8 @@ pub struct DefaultAgent {
     pub compacted_history: Vec<Json>,
     pub compact_requested: bool,
     start_time: Instant,
-    pub last_footer: Option<(Vec<String>, usize)>,
+    /// Everything the user sees and types goes through here.
+    pub ui: Box<dyn Ui>,
 }
 
 impl DefaultAgent {
@@ -87,8 +89,14 @@ impl DefaultAgent {
             compacted_history: Vec::new(),
             compact_requested: false,
             start_time: Instant::now(),
-            last_footer: None,
+            ui: Box::new(ui::Console::default()),
         }
+    }
+
+    /// Replace the front end, for embeddings and tests.
+    pub fn with_ui(mut self, ui: Box<dyn Ui>) -> Self {
+        self.ui = ui;
+        self
     }
 
     pub fn type_name(&self) -> &'static str {
@@ -161,7 +169,8 @@ impl DefaultAgent {
 
     pub fn add_messages(&mut self, messages: Vec<Json>) -> Vec<Json> {
         if self.interactive {
-            self.print_messages(&messages);
+            let view = self.message_view();
+            self.ui.messages(&messages, &view);
         }
         self.messages.extend(messages.iter().cloned());
         messages
@@ -272,7 +281,7 @@ impl DefaultAgent {
 
     pub fn step(&mut self) -> Result<Vec<Json>> {
         if self.interactive {
-            println!("\n{}", "─".repeat(40));
+            self.ui.rule();
         }
         let result = self
             .query()
@@ -288,7 +297,7 @@ impl DefaultAgent {
                     let hint = self.model.format_message(json!({"role":"user","content":self.config.get("wait_for_user_hint").cloned().unwrap_or_else(||json!("")),"extra":{"interrupt_type":"FormatError"}}));
                     let mut messages = error.messages.clone();
                     messages.push(hint);
-                    self.print_footer();
+                    self.footer();
                     return Err(MiniError {
                         kind: error.kind,
                         messages,
@@ -296,7 +305,7 @@ impl DefaultAgent {
                     });
                 }
             }
-            self.print_footer();
+            self.footer();
         }
         result
     }
@@ -314,15 +323,18 @@ impl DefaultAgent {
             || (self.cost_limit() > 0.0 && self.cost_limit() <= self.cost)
         {
             if self.interactive && self.stdin_interactive() {
-                println!(
-                    "Limits exceeded. Limits: {} steps, ${:.2}. Current spend: {} steps, ${:.2}.",
-                    self.step_limit(),
-                    self.cost_limit(),
-                    self.n_calls,
-                    self.cost
+                self.ui.line(
+                    Tone::Warning,
+                    &format!(
+                        "Limits exceeded. Limits: {} steps, ${:.2}. Current spend: {} steps, ${:.2}.",
+                        self.step_limit(),
+                        self.cost_limit(),
+                        self.n_calls,
+                        self.cost
+                    ),
                 );
-                let steps = self.prompt_line("New step limit: ")?;
-                let cost = self.prompt_line("New cost limit: ")?;
+                let steps = self.ui.read_line("New step limit: ")?;
+                let cost = self.ui.read_line("New cost limit: ")?;
                 self.set_limits(
                     steps.trim().parse().unwrap_or(self.step_limit()),
                     cost.trim().parse().unwrap_or(self.cost_limit()),
@@ -343,7 +355,14 @@ impl DefaultAgent {
             self.compact()?;
         }
         self.n_calls += 1;
-        let message = self.model.query(&self.messages)?;
+        let mut spinner = self
+            .interactive
+            .then(|| self.ui.spinner("Waiting for the LM to respond..."));
+        let result = self.model.query(&self.messages);
+        if let Some(spinner) = spinner.as_mut() {
+            spinner.stop();
+        }
+        let message = result?;
         self.cost += message
             .pointer("/extra/cost")
             .and_then(Value::as_f64)
@@ -373,7 +392,8 @@ impl DefaultAgent {
     pub fn compact(&mut self) -> Result<()> {
         self.compact_requested = false;
         if self.interactive {
-            println!("Compacting the conversation...");
+            self.ui
+                .line(Tone::Warning, "\nCompacting the conversation...");
         }
         let window = self.model.get_context_window().unwrap_or(0);
         let scale = if window > 0 {
@@ -451,9 +471,12 @@ impl DefaultAgent {
             ));
         }
         if self.interactive {
-            println!(
-                "Compacted to about {} tokens.",
-                fmt_tokens(compaction::estimate_tokens(&self.messages))
+            self.ui.line(
+                Tone::Warning,
+                &format!(
+                    "Compacted to about {} tokens.",
+                    ui::fmt_tokens(compaction::estimate_tokens(&self.messages))
+                ),
             );
         }
         Ok(())
@@ -612,13 +635,13 @@ impl DefaultAgent {
         if !needs {
             return Ok(());
         }
-        println!("Agent wants to run {} action(s):", commands.len());
-        for command in &commands {
-            println!("  {command}");
-        }
-        let answer = self.prompt_and_handle_slash_commands(
-            "Execute actions? Enter to confirm, type a comment to reject, /h for commands\n> ",
-        )?;
+        let commands: Vec<String> = commands.iter().map(|c| (*c).to_owned()).collect();
+        self.ui.actions(&commands);
+        self.ui.line(
+            Tone::Dim,
+            "Enter to confirm, type a comment to reject, or /h to show available commands",
+        );
+        let answer = self.prompt_and_handle_slash_commands("> ")?;
         match answer.trim() {
             "" | "/y" => Ok(()),
             "/u" => Err(MiniError::new(
@@ -640,13 +663,17 @@ impl DefaultAgent {
             ));
         }
         loop {
-            let prompt = if error.kind == ErrorKind::WaitForUser {
-                "Your turn: reply, or Enter to quit (/h for commands)\n> "
+            if error.kind == ErrorKind::WaitForUser {
+                self.ui
+                    .line(Tone::Warning, "Your turn: reply, or Enter to quit");
             } else {
-                "Agent wants to finish. Type new task or Enter to quit (/h for commands)\n> "
-            };
+                self.ui.line(
+                    Tone::Warning,
+                    "Agent wants to finish. Type new task or Enter to quit",
+                );
+            }
             let answer = self
-                .prompt_and_handle_slash_commands(prompt)?
+                .prompt_and_handle_slash_commands("> ")?
                 .trim()
                 .to_owned();
             if answer == "/u" {
@@ -679,42 +706,32 @@ impl DefaultAgent {
         }
     }
 
-    pub fn prompt_line(&self, prompt: &str) -> Result<String> {
-        print!("{prompt}");
-        let mut stdout = std::io::stdout();
-        std::io::Write::flush(&mut stdout)?;
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line)? == 0 {
-            return Err(crate::error::value_error("EOF while reading input"));
-        }
-        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
-    }
-
     fn stdin_interactive(&self) -> bool {
         std::io::IsTerminal::is_terminal(&std::io::stdin())
     }
 
     pub fn prompt_and_handle_slash_commands(&mut self, prompt: &str) -> Result<String> {
         loop {
-            let input = self.prompt_line(prompt)?;
+            let input = self.ui.read_line(prompt)?;
             match input.as_str() {
-                "/m" => return self.multiline_prompt(),
-                "/h" => {
-                    println!(
-                        "Current mode: {}\n/y yolo  /c confirm  /u human  /m multiline  /e [level] thinking  /compact compact  /model [name] switch model",
-                        self.mode()
+                "/m" => {
+                    return self.ui.read_multiline(
+                        "Enter multiline input. Finish with a single '.' on its own line.",
                     );
+                }
+                "/h" => {
+                    self.help();
                     continue;
                 }
                 "/compact" => {
                     self.compact_requested = self.messages.len() > 3;
-                    println!(
-                        "{}",
+                    self.ui.line(
+                        Tone::Warning,
                         if self.compact_requested {
                             "Compacting before the next model call."
                         } else {
                             "Nothing to compact yet."
-                        }
+                        },
                     );
                     continue;
                 }
@@ -725,11 +742,13 @@ impl DefaultAgent {
                         _ => "human",
                     };
                     if self.mode() == mode {
-                        println!("Already in {mode} mode.");
+                        self.ui
+                            .line(Tone::Error, &format!("Already in {mode} mode."));
                         continue;
                     }
                     self.set_mode(mode);
-                    println!("Switched to {mode} mode.");
+                    self.ui
+                        .line(Tone::Success, &format!("Switched to {mode} mode."));
                     return Ok(input);
                 }
                 _ => {}
@@ -739,28 +758,15 @@ impl DefaultAgent {
                 continue;
             }
             if input == "/model" || input.starts_with("/model ") {
-                self.handle_model_command(input.trim_start_matches("/model").trim());
+                self.handle_model_command(input.trim_start_matches("/model").trim())?;
                 continue;
             }
             return Ok(input);
         }
     }
 
-    fn multiline_prompt(&self) -> Result<String> {
-        println!("Enter multiline input. Finish with a single '.' on its own line.");
-        let mut lines = Vec::new();
-        loop {
-            let line = self.prompt_line("")?;
-            if line == "." {
-                break;
-            }
-            lines.push(line);
-        }
-        Ok(lines.join("\n"))
-    }
-
-    fn handle_thinking_command(&mut self, level: &str) {
-        let levels = self.model.get_thinking_levels().unwrap_or_else(|| {
+    fn thinking_levels(&self) -> Vec<String> {
+        self.model.get_thinking_levels().unwrap_or_else(|| {
             vec![
                 "high".into(),
                 "medium".into(),
@@ -768,31 +774,127 @@ impl DefaultAgent {
                 "minimal".into(),
                 "none".into(),
             ]
-        });
+        })
+    }
+
+    fn thinking_level(&self) -> String {
+        self.model
+            .config()
+            .get("model_kwargs")
+            .and_then(|kwargs| kwargs.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .unwrap_or("unset")
+            .to_owned()
+    }
+
+    /// The rows `/model` and the pre-flight picker show.
+    fn model_rows(&self) -> Vec<PickerRow> {
+        let current = self.current_model_name();
+        self.model_profiles()
+            .iter()
+            .map(|(name, profile)| {
+                let model = profile.get("model_name").and_then(Value::as_str);
+                PickerRow {
+                    label: name.clone(),
+                    detail: model.map(str::to_owned),
+                    current: model.unwrap_or(&current) == current,
+                }
+            })
+            .collect()
+    }
+
+    /// The rows the thinking-level picker shows.
+    fn thinking_rows(&self, levels: &[String]) -> Vec<PickerRow> {
+        let current = self.thinking_level();
+        levels
+            .iter()
+            .map(|level| PickerRow {
+                label: level.clone(),
+                detail: None,
+                current: *level == current,
+            })
+            .collect()
+    }
+
+    fn help(&mut self) {
+        let levels = self.thinking_levels();
+        let mode = self.mode().to_owned();
+        let level = self.thinking_level();
+        let model = self.current_model_name();
+        let lines = [
+            (Tone::Plain, format!("Current mode: {mode}")),
+            (
+                Tone::Plain,
+                "/y to switch to yolo mode (execute LM commands without confirmation)".into(),
+            ),
+            (
+                Tone::Plain,
+                "/c to switch to confirmation mode (ask for confirmation before executing LM commands)"
+                    .into(),
+            ),
+            (
+                Tone::Plain,
+                "/u to switch to human mode (execute commands issued by the user)".into(),
+            ),
+            (Tone::Plain, "/m to enter multiline comment".into()),
+            (
+                Tone::Plain,
+                format!(
+                    "/e to cycle the thinking level (currently {level}: {})",
+                    if levels.is_empty() {
+                        "none supported".to_owned()
+                    } else {
+                        levels.join(" -> ")
+                    }
+                ),
+            ),
+            (
+                Tone::Plain,
+                "/e <level> to set it directly (e.g. /e low)".into(),
+            ),
+            (
+                Tone::Plain,
+                "/compact to compact the conversation before the next model call".into(),
+            ),
+            (
+                Tone::Plain,
+                format!("/model to pick another model from `model_profiles` (currently {model})"),
+            ),
+        ];
+        for (tone, text) in lines {
+            self.ui.line(tone, &text);
+        }
+    }
+
+    fn handle_thinking_command(&mut self, level: &str) {
+        let levels = self.thinking_levels();
         if levels.is_empty() {
-            println!("This model accepts no reasoning level.");
+            self.ui
+                .line(Tone::Warning, "This model accepts no reasoning level.");
             return;
         }
         let chosen = if level.is_empty() {
-            let current = self
-                .model
-                .config()
-                .get("model_kwargs")
-                .and_then(|m| m.get("reasoning_effort"))
-                .and_then(Value::as_str)
-                .unwrap_or("unset");
+            let current = self.thinking_level();
             levels
                 .iter()
-                .position(|l| l == current)
+                .position(|l| *l == current)
                 .map(|i| levels[(i + 1) % levels.len()].clone())
                 .unwrap_or_else(|| levels[0].clone())
         } else {
-            level.to_lowercase()
+            level
+                .parse::<usize>()
+                .ok()
+                .filter(|index| *index > 0 && *index <= levels.len())
+                .map(|index| levels[index - 1].clone())
+                .unwrap_or_else(|| level.to_lowercase())
         };
         if !levels.contains(&chosen) {
-            println!(
-                "Unknown thinking level '{chosen}'. Choose one of: {}",
-                levels.join(", ")
+            self.ui.line(
+                Tone::Error,
+                &format!(
+                    "Unknown thinking level '{chosen}'. Choose one of: {}",
+                    levels.join(", ")
+                ),
             );
             return;
         }
@@ -804,41 +906,39 @@ impl DefaultAgent {
         {
             kwargs.insert("reasoning_effort".into(), json!(chosen));
         }
-        println!("Thinking level: {chosen}");
+        self.ui
+            .line(Tone::Success, &format!("Thinking level: {chosen}"));
     }
 
-    fn handle_model_command(&mut self, argument: &str) {
-        let profiles = self
-            .model
-            .config()
-            .get("model_profiles")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if profiles.is_empty() {
-            println!("No model profiles configured.");
-            return;
-        }
+    fn handle_model_command(&mut self, argument: &str) -> Result<()> {
+        let profiles = self.model_profiles();
         let names: Vec<_> = profiles.keys().cloned().collect();
+        if profiles.is_empty() {
+            self.ui.line(
+                Tone::Warning,
+                "No model profiles configured. Add `model_profiles` to your config file, then run /model again.",
+            );
+            return Ok(());
+        }
         let selected = if argument.is_empty() {
-            for (i, name) in names.iter().enumerate() {
-                println!("{}. {name}", i + 1);
-            }
-            let answer = self
-                .prompt_line("Number or name (Enter to cancel): ")
-                .unwrap_or_default();
-            if answer.is_empty() {
-                return;
-            }
+            let Some(answer) = self.ui.picker(
+                "Available models:",
+                &self.model_rows(),
+                "Number or name (Enter to cancel): ",
+            )?
+            else {
+                return Ok(());
+            };
             answer
-                .parse::<usize>()
-                .ok()
-                .filter(|i| *i > 0 && *i <= names.len())
-                .map(|i| names[i - 1].clone())
-                .unwrap_or(answer)
         } else {
             argument.to_owned()
         };
+        let selected = selected
+            .parse::<usize>()
+            .ok()
+            .filter(|index| *index > 0 && *index <= names.len())
+            .map(|index| names[index - 1].clone())
+            .unwrap_or(selected);
         let matched: Vec<_> = names
             .iter()
             .filter(|n| {
@@ -853,166 +953,166 @@ impl DefaultAgent {
         } else {
             selected
         };
-        match self.model.apply_profile(&name) {
-            Ok(model) => println!("Model: {name} ({model})"),
-            Err(error) => println!("Could not switch model: {error}"),
-        }
-    }
-
-    pub fn preflight(&mut self) -> Result<()> {
-        let profiles = self
-            .model
-            .config()
-            .get("model_profiles")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if !profiles.is_empty() {
-            for (i, name) in profiles.keys().enumerate() {
-                println!("{}. {name}", i + 1);
-            }
-            let choice = self.prompt_line("Model (number/name, Enter to keep): ")?;
-            if !choice.is_empty() {
-                self.handle_model_command(&choice);
-            }
-        } else {
-            println!(
-                "Model: {}",
-                self.model
-                    .config()
-                    .get("model_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
+        if !profiles.contains_key(&name) {
+            self.ui.line(
+                Tone::Error,
+                &format!(
+                    "Unknown model profile '{name}'. Choose one of: {}",
+                    if names.is_empty() {
+                        "(none configured)".to_owned()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
             );
-        }
-        let levels = self.model.get_thinking_levels().unwrap_or_else(|| {
-            vec![
-                "high".into(),
-                "medium".into(),
-                "low".into(),
-                "minimal".into(),
-                "none".into(),
-            ]
-        });
-        if levels.is_empty() {
             return Ok(());
         }
-        println!("Thinking level: {}", levels.join(", "));
-        let choice = self.prompt_line("Thinking (number/name, Enter to keep): ")?;
-        if !choice.is_empty() {
-            self.handle_thinking_command(&choice);
+        match self.model.apply_profile(&name) {
+            Ok(model) => self
+                .ui
+                .line(Tone::Success, &format!("Model: {name} ({model})")),
+            Err(error) => self
+                .ui
+                .line(Tone::Error, &format!("Could not switch model: {error}")),
         }
         Ok(())
     }
 
-    fn print_messages(&self, messages: &[Json]) {
-        for message in messages {
-            let role = message_role(message);
-            let content = get_content_string(message);
-            match role {
-                "tool" => {
-                    if self
-                        .config
-                        .get("show_observations")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true)
-                    {
-                        println!("\nTool:\n{content}");
-                    } else {
-                        self.print_observation(message);
-                    }
-                }
-                "assistant" => {
-                    println!("\nmini-swe-agent:");
-                    if let Some(reasoning) = message
-                        .get("reasoning_content")
-                        .or_else(|| message.get("reasoning"))
-                        .or_else(|| message.get("thinking"))
-                        .and_then(Value::as_str)
-                    {
-                        println!("{reasoning}");
-                    }
-                    println!("{content}");
-                }
-                _ => println!("\n{}:\n{content}", role.to_uppercase()),
+    pub fn preflight(&mut self) -> Result<()> {
+        let profiles = self.model_profiles();
+        if profiles.is_empty() {
+            self.ui.line(
+                Tone::Success,
+                &format!("Model: {}", self.current_model_name()),
+            );
+        } else if let Some(choice) = self.ui.picker(
+            "Available models:",
+            &self.model_rows(),
+            "Model (number/name, Enter to keep): ",
+        )? {
+            self.handle_model_command(&choice)?;
+        }
+        let levels = self.thinking_levels();
+        if levels.is_empty() {
+            self.ui.line(
+                Tone::Warning,
+                "This model accepts no reasoning level, skipping.",
+            );
+            return Ok(());
+        }
+        let Some(mut choice) = self.ui.picker(
+            "Thinking level:",
+            &self.thinking_rows(&levels),
+            "Thinking (number/name, Enter to keep): ",
+        )?
+        else {
+            return Ok(());
+        };
+        if let Ok(index) = choice.parse::<usize>() {
+            if (1..=levels.len()).contains(&index) {
+                choice = levels[index - 1].clone();
             }
+        }
+        self.handle_thinking_command(&choice);
+        Ok(())
+    }
+
+    fn show_observations(&self) -> bool {
+        self.config
+            .get("show_observations")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    fn message_view(&self) -> MessageView {
+        MessageView {
+            show_observations: self.show_observations(),
+            // The confirmation prompt lists the commands that are about to run
+            show_tool_calls: self.mode() != "confirm",
+            preview_lines: self
+                .config
+                .get("observation_preview_lines")
+                .and_then(Value::as_u64)
+                .unwrap_or(4) as usize,
         }
     }
 
-    fn print_observation(&self, message: &Json) {
-        let extra = message_extra(message);
-        let code = extra.get("returncode").and_then(Value::as_i64);
-        println!(
-            "↳ {}",
-            code.map(|c| if c == -1 {
-                "not executed".into()
-            } else {
-                format!("exit {c}")
-            })
-            .unwrap_or_else(|| "not executed".into())
-        );
-        let output = extra
-            .get("raw_output")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let lines: Vec<_> = output.lines().collect();
-        let limit = self
-            .config
-            .get("observation_preview_lines")
-            .and_then(Value::as_u64)
-            .unwrap_or(4) as usize;
-        if lines.len() <= 2 * limit {
-            for line in lines {
-                println!("  {line}");
-            }
-        } else {
-            for line in &lines[..limit] {
-                println!("  {line}");
-            }
-            println!("  … {} lines elided …", lines.len() - 2 * limit);
-            for line in &lines[lines.len() - limit..] {
-                println!("  {line}");
-            }
-        }
+    fn total_cost(&self) -> f64 {
+        // `self.cost` is only charged for a failed call once `run()` handles the FormatError, which
+        // happens after the step's footer is printed, so summing the messages stays current.
+        let recorded = self
+            .messages
+            .iter()
+            .filter_map(|message| message.pointer("/extra/cost").and_then(Value::as_f64))
+            .sum::<f64>();
+        recorded.max(self.cost)
     }
 
-    fn print_footer(&mut self) {
-        let model = self
-            .model
+    fn usage_totals(&self) -> Usage {
+        let mut totals = Usage::default();
+        for usage in self
+            .messages
+            .iter()
+            .filter_map(|m| m.pointer("/extra/usage"))
+        {
+            let get = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            totals.prompt += get("prompt_tokens");
+            totals.completion += get("completion_tokens");
+            totals.cached += get("cached_tokens");
+            totals.written += get("cache_write_tokens");
+            if get("prompt_tokens") > 0 {
+                totals.context = get("prompt_tokens") + get("completion_tokens");
+            }
+        }
+        totals
+    }
+
+    fn model_profiles(&self) -> Map {
+        self.model
+            .config()
+            .get("model_profiles")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn current_model_name(&self) -> String {
+        self.model
             .config()
             .get("model_name")
             .and_then(Value::as_str)
             .unwrap_or("unknown")
-            .to_owned();
-        let mut segments = vec![model, format!("step {}", self.n_calls), fmt_cost(self.cost)];
-        if let Some(window) = self.model.get_context_window() {
-            if let Some(usage) = self
-                .messages
-                .iter()
-                .rev()
-                .find_map(|m| m.pointer("/extra/usage"))
-            {
-                let tokens = usage
-                    .get("prompt_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    + usage
-                        .get("completion_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                segments.push(format!(
-                    "ctx {}/{} {}%",
-                    fmt_tokens(tokens as usize),
-                    fmt_tokens(window as usize),
-                    100 * tokens / window
-                ));
-            }
-        }
-        let signature = (segments.clone(), self.messages.len());
-        if self.last_footer.as_ref() != Some(&signature) {
-            println!("{}", segments.join("  │  "));
-            self.last_footer = Some(signature);
-        }
+            .to_owned()
+    }
+
+    fn active_profile_name(&self) -> Option<String> {
+        let current = self.current_model_name();
+        self.model_profiles()
+            .iter()
+            .find(|(_, profile)| {
+                profile.get("model_name").and_then(Value::as_str) == Some(current.as_str())
+            })
+            .map(|(name, _)| name.clone())
+    }
+
+    fn footer(&mut self) {
+        let usage = self.usage_totals();
+        let footer = Footer {
+            label: self
+                .active_profile_name()
+                .unwrap_or_else(|| self.current_model_name()),
+            step: self.n_calls,
+            step_limit: self.step_limit(),
+            elapsed_seconds: self.start_time.elapsed().as_secs(),
+            cost: self.total_cost(),
+            context_tokens: usage.context,
+            context_window: self.model.get_context_window().unwrap_or(0),
+            prompt_tokens: usage.prompt,
+            cached_tokens: usage.cached,
+            cache_write_tokens: usage.written,
+            messages: self.messages.len(),
+        };
+        self.ui.footer(&footer);
     }
 
     pub fn serialize(&self) -> Json {
@@ -1057,25 +1157,15 @@ impl DefaultAgent {
     }
 }
 
-pub fn fmt_cost(cost: f64) -> String {
-    if cost == 0.0 {
-        "$0.00".into()
-    } else if cost < 0.01 {
-        format!("${cost:.6}")
-    } else if cost < 1.0 {
-        format!("${cost:.4}")
-    } else {
-        format!("${cost:.2}")
-    }
-}
-pub fn fmt_tokens(count: usize) -> String {
-    if count >= 1_000_000 {
-        format!("{:.1}M", count as f64 / 1_000_000.0)
-    } else if count >= 1_000 {
-        format!("{:.1}k", count as f64 / 1000.0)
-    } else {
-        count.to_string()
-    }
+pub use crate::ui::{fmt_cost, fmt_tokens};
+
+#[derive(Default)]
+struct Usage {
+    prompt: u64,
+    completion: u64,
+    cached: u64,
+    written: u64,
+    context: u64,
 }
 
 pub fn get_agent(

@@ -6,6 +6,8 @@ This port was written against the `Wiselfx/mini-swe-agent` fork at version
 | Python component | Rust component |
 | --- | --- |
 | `agents/default.py` | `src/agents/default.rs` |
+| Rich console output, prompts, spinners | `src/ui/` (behind the `Ui` trait) |
+| `list_sessions` / prompt-toolkit input | `src/ui/prompt.rs`, `src/run/utilities/sessions.rs` |
 | `agents/interactive.py` | interactive mode in `src/agents/default.rs` |
 | `agents/utils/compaction.py` | `src/agents/compaction.rs` |
 | `models/litellm_model.py` | `src/models/native.rs` |
@@ -54,11 +56,15 @@ This port was written against the `Wiselfx/mini-swe-agent` fork at version
   instead of importing the Python `programbench` package.
 - Local SWE-bench Parquet loading is not included; Hugging Face and JSON/JSONL
   dataset loading are supported.
-- The terminal UI is native Ratatui/Crossterm rather than Rich/Textual. The
-  inspector navigation keys and trajectory grouping are retained.
-- Interactive `Ctrl+C` handling is not yet equivalent during a blocking provider
-  request; normal completion, rejection, mode switching, and limit prompts are
-  implemented.
+- The terminal UI is native Rust rather than Rich/Textual: ANSI styling in
+  `src/style.rs`, an event `Ui` trait with the console implementation in
+  `src/ui/`, rustyline for input, and Ratatui for the inspector. The inspector
+  navigation keys and trajectory grouping are retained, and the interactive
+  agent matches the Python CLI presentation. See [UX_PARITY.md](UX_PARITY.md)
+  for what matches and what does not.
+- Interactive `Ctrl+C` interrupts the turn at any prompt. During a blocking
+  provider request it is still not equivalent; completion, rejection, mode
+  switching, and limit prompts are implemented.
 
 ## Verification
 

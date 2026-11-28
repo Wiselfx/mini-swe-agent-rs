@@ -9,10 +9,11 @@ use mini_swe_agent::{
     run::{
         init,
         utilities::{
-            config::{configure_if_first_time, prompt},
-            sessions::new_session_path,
+            config::configure_if_first_time,
+            sessions::{cwd_dir, new_session_path},
         },
     },
+    style,
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, io::IsTerminal, path::PathBuf};
@@ -21,29 +22,42 @@ use std::{collections::HashMap, io::IsTerminal, path::PathBuf};
 #[command(
     name = "mini",
     about = "Run mini-SWE-agent in your local environment.",
+    after_help = "More information:\n  https://mini-swe-agent.com/latest/usage/mini/\n\nExamples:\n  mini -t \"Fix the failing tests in this repository\"\n  mini -y -t \"Explain what this repository does\"\n  mini -c mini.yaml -c model.model_kwargs.temperature=0\n  mini -r",
     version
 )]
 struct Args {
+    /// Model to use, e.g. anthropic/claude-sonnet-4-5-20250929
     #[arg(short = 'm', long)]
     model: Option<String>,
+    /// Model class to use (e.g. 'litellm')
     #[arg(long)]
     model_class: Option<String>,
+    /// Agent class to use (e.g. 'interactive')
     #[arg(long)]
     agent_class: Option<String>,
+    /// Environment class to use (e.g. 'local')
     #[arg(long)]
     environment_class: Option<String>,
+    /// Task/problem statement
     #[arg(short = 't', long)]
     task: Option<String>,
+    /// Run without confirmation
     #[arg(short = 'y', long)]
     yolo: bool,
+    /// Cost limit in dollars. Set to 0 to disable
     #[arg(short = 'l', long)]
     cost_limit: Option<f64>,
+    /// Config files, filenames, or key=value pairs; merged left to right.
+    /// Setting this replaces the default mini.yaml
     #[arg(short = 'c', long = "config", default_values_t = [default_config()])]
     config: Vec<String>,
+    /// Trajectory file (default: a new session file). With -r: the session to resume
     #[arg(short = 'o', long)]
     output: Option<PathBuf>,
+    /// Exit as soon as the agent wants to finish instead of prompting
     #[arg(long)]
     exit_immediately: bool,
+    /// Resume a session: pick one, or pass its file with -o
     #[arg(short = 'r', long)]
     resume: bool,
 }
@@ -62,7 +76,17 @@ fn main() {
 
 fn execute(args: Args) -> Result<()> {
     configure_if_first_time()?;
-    println!("Building agent config from specs: {:?}", args.config);
+    println!(
+        "Building agent config from specs: {}",
+        style::bold_green(format!(
+            "[{}]",
+            args.config
+                .iter()
+                .map(|spec| format!("'{spec}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    );
     let mut configs = args
         .config
         .iter()
@@ -94,7 +118,22 @@ fn execute(args: Args) -> Result<()> {
             model.insert("model_class".into(), model_type);
         }
         configs.push(json!({"model":model}));
-        println!("Resuming {}", path.display());
+        println!("Resuming {}", style::bold_green(path.display()));
+        let sessions_root = cwd_dir().parent().map(ToOwned::to_owned);
+        if path.parent().and_then(|parent| parent.parent()) == sessions_root.as_deref()
+            && path.parent() != Some(cwd_dir().as_path())
+        {
+            println!(
+                "{}",
+                style::bold_yellow(format!(
+                    "This session ran in another directory ({}).",
+                    path.parent()
+                        .and_then(|parent| parent.file_name())
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ))
+            );
+        }
         saved = Some(data);
         output = Some(path);
     }
@@ -180,7 +219,8 @@ fn execute(args: Args) -> Result<()> {
         }) {
             let text = get_content_string(last);
             println!(
-                "Last reply:\n{}",
+                "{}:\n{}",
+                style::bold("Last reply"),
                 text.chars()
                     .rev()
                     .take(2000)
@@ -202,31 +242,40 @@ fn execute(args: Args) -> Result<()> {
             if agent.interactive && std::io::stdin().is_terminal() && messages.is_none() {
                 agent.preflight()?;
             }
-            println!("What do you want to do?");
-            multiline_prompt()?
+            println!("{}", style::bold_yellow("What do you want to do?"));
+            let task = agent
+                .ui
+                .read_multiline("Enter your task. Finish with a single '.' on its own line.")?;
+            println!("{}", style::bold_green("Got that, thanks!"));
+            task
         }
     };
     if agent.output_path().is_none() {
         agent.set_output_path(Some(new_session_path(&task)));
     }
+    let steps = if agent.step_limit() > 0 {
+        agent.step_limit().to_string()
+    } else {
+        "unlimited".to_owned()
+    };
+    let budget = if agent.cost_limit() > 0.0 {
+        format!("${:.2}", agent.cost_limit())
+    } else {
+        "none".to_owned()
+    };
+    println!(
+        "{}  │  {}  │  steps {steps}  │  budget {budget}",
+        style::bold_green(agent.current_model_name()),
+        style::bold_yellow(agent.mode()),
+    );
     agent.run(task, messages, Map::new())?;
     if let Some(path) = agent.output_path() {
-        println!("Saved trajectory to '{}'", path.display());
+        println!(
+            "Saved trajectory to {}",
+            style::bold_green(format!("'{}'", path.display()))
+        );
     }
     Ok(())
-}
-
-fn multiline_prompt() -> Result<String> {
-    println!("Enter your task. Finish with a single '.' on its own line.");
-    let mut lines = Vec::new();
-    loop {
-        let line = prompt("", "")?;
-        if line == "." {
-            break;
-        }
-        lines.push(line);
-    }
-    Ok(lines.join("\n"))
 }
 
 #[allow(dead_code)]

@@ -1,4 +1,4 @@
-use crate::Map;
+use crate::{Map, style};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -47,17 +47,40 @@ impl ProgressManager {
     }
     pub fn render(&self) {
         let cost = crate::models::stats::global_cost();
-        println!(
-            "\rOverall {}/{} (${:.2})  {}",
+        let ratio = if self.total == 0 {
+            1.0
+        } else {
+            self.completed as f64 / self.total as f64
+        };
+        let filled = (ratio * 20.0).round() as usize;
+        let bar = format!(
+            "{}{}",
+            "█".repeat(filled.min(20)),
+            "░".repeat(20 - filled.min(20))
+        );
+        let elapsed = self.started.elapsed().as_secs();
+        let statuses = self
+            .statuses
+            .iter()
+            .map(|(status, ids)| format!("{status}:{}", ids.len()))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let line = format!(
+            "{} {}/{} ({:.0}%)  ${:.2}  {:02}:{:02}:{:02}  {statuses}",
+            style::cyan(bar),
             self.completed,
             self.total,
+            100.0 * ratio,
             cost,
-            self.statuses
-                .iter()
-                .map(|(s, v)| format!("{s}:{}", v.len()))
-                .collect::<Vec<_>>()
-                .join("  ")
+            elapsed / 3600,
+            elapsed / 60 % 60,
+            elapsed % 60
         );
+        if style::supports_progress() {
+            print!("\r\x1b[2K{line}");
+        } else {
+            println!("{line}");
+        }
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }
