@@ -102,28 +102,35 @@ impl Ui for Console {
             });
         }
         if footer.prompt_tokens > 0 {
-            segments.push(format!(
+            // reads and writes are one fact, and wrapping between them leaves an
+            // orphaned "400 written" on its own line
+            let mut cache = format!(
                 "cache {} read, {:.0}% hit",
                 fmt_tokens(footer.cached_tokens as usize),
                 100.0 * footer.cached_tokens as f64 / footer.prompt_tokens as f64
-            ));
+            );
             if footer.cache_write_tokens > 0 {
-                segments.push(format!(
-                    "{} written",
+                cache.push_str(&format!(
+                    ", {} written",
                     fmt_tokens(footer.cache_write_tokens as usize)
                 ));
             }
+            segments.push(cache);
         }
         let signature = (segments.clone(), footer.messages);
         if self.last_footer.as_ref() == Some(&signature) {
             return;
         }
         self.last_footer = Some(signature);
-        println!("{}", style::dim(segments.join("  │  ")));
+        for line in wrap_segments(&segments, style::width()) {
+            println!("{}", style::dim(line));
+        }
     }
 
     fn line(&mut self, tone: Tone, text: &str) {
-        println!("{}", tone.paint(text));
+        for line in wrap(text, style::width().saturating_sub(1)) {
+            println!("{}", tone.paint(&line));
+        }
     }
 
     fn read_line(&mut self, prompt: &str) -> Result<String> {
@@ -133,32 +140,38 @@ impl Ui for Console {
     fn picker(&mut self, title: &str, rows: &[PickerRow], prompt: &str) -> Result<Option<String>> {
         let column = rows
             .iter()
+            .filter(|row| row.detail.is_some())
             .map(|row| row.label.chars().count())
             .max()
             .unwrap_or(0)
             + 2;
-        let room = style::width().saturating_sub(column + 20).max(20);
+        let room = style::width().saturating_sub(column + 12).max(16);
         println!("{title}");
         for (index, row) in rows.iter().enumerate() {
             let detail = row
                 .detail
-                .as_ref()
+                .as_deref()
+                .filter(|detail| !detail.trim().is_empty())
                 .map(|detail| format!(" {}", style::dim(shorten(detail, room))))
                 .unwrap_or_default();
+            let label = if row.current {
+                style::bold(&row.label)
+            } else {
+                row.label.clone()
+            };
+            let padding = if detail.is_empty() {
+                String::new()
+            } else {
+                " ".repeat(column.saturating_sub(row.label.chars().count()))
+            };
             let current = if row.current {
                 format!(" {}", style::dim("(current)"))
             } else {
                 String::new()
             };
-            let padding = if row.detail.is_some() {
-                " ".repeat(column.saturating_sub(row.label.chars().count()))
-            } else {
-                String::new()
-            };
             println!(
-                "{}. {}{padding}{detail}{current}",
-                style::bold_green(index + 1),
-                row.label,
+                "{}. {label}{padding}{detail}{current}",
+                style::dim(index + 1)
             );
         }
         let answer = self.editor.read(prompt)?;
@@ -166,9 +179,14 @@ impl Ui for Console {
     }
 
     fn actions(&mut self, commands: &[String]) {
+        let noun = if commands.len() == 1 {
+            "action"
+        } else {
+            "actions"
+        };
         println!(
             "\n{}",
-            style::bold_yellow(format!("Agent wants to run {} action(s):", commands.len()))
+            style::bold_yellow(format!("Agent wants to run {} {noun}:", commands.len()))
         );
         for command in commands {
             if command.trim().contains('\n') {
@@ -265,11 +283,13 @@ fn tool_calls(message: &Json) {
 
 fn observation(message: &Json, preview_lines: usize) {
     let extra = message_extra(message);
-    let outcome = match extra.get("returncode").and_then(Value::as_i64) {
-        Some(code) if code != -1 => format!("exit {code}"),
-        _ => "not executed".to_owned(),
-    };
-    println!("{}", style::dim(format!("↳ {outcome}")));
+    match extra.get("returncode").and_then(Value::as_i64) {
+        Some(0) => println!("{}", style::dim("↳ exit 0")),
+        Some(code) if code != -1 => {
+            println!("{}{}", style::dim("↳ "), style::red(format!("exit {code}")))
+        }
+        _ => println!("{}", style::dim("↳ not executed")),
+    }
     let output = extra
         .get("raw_output")
         .and_then(Value::as_str)
@@ -301,6 +321,64 @@ fn observation(message: &Json, preview_lines: usize) {
     for line in &lines[lines.len() - limit..] {
         println!("  {line}");
     }
+}
+
+/// Break on separators rather than mid-phrase, so a narrow terminal gets extra
+/// footer lines instead of a ragged wrap.
+fn wrap_segments(segments: &[String], width: usize) -> Vec<String> {
+    const SEPARATOR: &str = "  │  ";
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for segment in segments {
+        let width_of = |text: &str| text.chars().count();
+        if current.is_empty() {
+            current = shorten(segment, width);
+        } else if width_of(&current) + SEPARATOR.len() + width_of(segment) <= width {
+            current.push_str(SEPARATOR);
+            current.push_str(segment);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current = shorten(segment, width);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Word wrap with a hanging indent, so long notices read as blocks instead of
+/// running off the edge of the terminal.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    const INDENT: usize = 2;
+    let width = width.max(INDENT + 20);
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let mut current = String::new();
+        for word in line.split_whitespace() {
+            let step = word.chars().count() + usize::from(!current.is_empty());
+            if !current.is_empty() && INDENT + current.chars().count() + step > width {
+                lines.push(current.clone());
+                current.clear();
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        lines.push(current);
+    }
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 || line.is_empty() {
+                line
+            } else {
+                format!("{}{line}", " ".repeat(INDENT))
+            }
+        })
+        .collect()
 }
 
 /// Keep one pathological line (a minified bundle, a huge JSON blob) from filling the screen.

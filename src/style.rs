@@ -1,15 +1,6 @@
 //! ANSI styling for the interactive terminal, mirroring the Python port's Rich output.
 
-use std::{
-    fmt::Display,
-    io::{IsTerminal, Write},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, JoinHandle},
-    time::Duration,
-};
+use std::{fmt::Display, io::IsTerminal, sync::OnceLock};
 
 fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -85,62 +76,4 @@ pub fn indent(text: &str, prefix: &str) -> String {
         .map(|line| format!("{prefix}{line}"))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Spinner on stdout while waiting for a model reply. A no-op without a terminal.
-pub struct Spinner {
-    stop: Option<Arc<AtomicBool>>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl Spinner {
-    pub fn start(label: &str) -> Self {
-        if !enabled() {
-            return Self {
-                stop: None,
-                handle: None,
-            };
-        }
-        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let label = label.to_owned();
-        let handle = thread::spawn(move || {
-            let mut frame = 0;
-            while !flag.load(Ordering::Relaxed) {
-                let mut out = std::io::stdout();
-                let _ = write!(
-                    out,
-                    "\r\x1b[2K{} {}",
-                    dim(FRAMES[frame % FRAMES.len()]),
-                    dim(&label)
-                );
-                let _ = out.flush();
-                frame += 1;
-                thread::sleep(Duration::from_millis(90));
-            }
-            let mut out = std::io::stdout();
-            let _ = write!(out, "\r\x1b[2K\r");
-            let _ = out.flush();
-        });
-        Self {
-            stop: Some(stop),
-            handle: Some(handle),
-        }
-    }
-
-    pub fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for Spinner {
-    fn drop(&mut self) {
-        self.stop();
-    }
 }

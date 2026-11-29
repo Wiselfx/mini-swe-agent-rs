@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Spinner on stdout while waiting for a model reply. A no-op without a terminal.
@@ -25,8 +25,10 @@ impl Spinner {
         let flag = Arc::clone(&stop);
         let label = label.to_owned();
         let handle = thread::spawn(move || {
+            let started = Instant::now();
             let mut frame = 0;
             while !flag.load(Ordering::Relaxed) {
+                let seconds = started.elapsed().as_secs();
                 let mut out = std::io::stdout();
                 let _ = write!(
                     out,
@@ -34,6 +36,9 @@ impl Spinner {
                     style::dim(FRAMES[frame % FRAMES.len()]),
                     style::dim(&label)
                 );
+                if seconds > 0 {
+                    let _ = write!(out, " {}", style::dim(format!("({seconds}s)")));
+                }
                 let _ = out.flush();
                 frame += 1;
                 thread::sleep(Duration::from_millis(90));

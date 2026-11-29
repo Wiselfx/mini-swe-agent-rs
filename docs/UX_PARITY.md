@@ -49,6 +49,11 @@ does means editing `src/agents/`.
 - Numbers work everywhere a numbered list is shown: `/e 2`, `/model 2`, and the
   pre-flight pickers all resolve by index.
 - The thinking-level picker lists one level per row (Python prints them inline).
+- The footer wraps on segment boundaries, so a narrow terminal gets a second
+  line instead of a ragged break inside "cache 11.0k read, 92% hit".
+- Long notices wrap with a hanging indent rather than running to the edge.
+- Non-zero exit codes are drawn in red; observations keep `↳ exit N` instead of
+  a `Tool:` heading.
 - Ctrl+C at any prompt interrupts the turn (`Interrupted by user: ...`) instead
   of killing the process.
 - Footer adds elapsed time and `step N/M` when a step limit is set.
